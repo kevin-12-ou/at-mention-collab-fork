@@ -257,3 +257,135 @@ it.effect("a queued /logout edit without provider management must keep an attach
     expect(captured[2]).not.toHaveProperty("attachments");
   }).pipe(Effect.provide(layerIntakeTest)),
 );
+
+// Stopping one thread of a group, with the service recording every command it is given.
+const stopOneOfGroup = (groupId: string | undefined) => {
+  const captured: OrchestrationV2ServerCommand[] = [];
+  const groupThreads = [
+    ThreadId.make("thread-group-a"),
+    ThreadId.make("thread-group-b"),
+    ThreadId.make("thread-group-c"),
+  ];
+  const layer = Layer.mock(ThreadManagementService.ThreadManagementService)({
+    dispatch: (command) =>
+      Effect.sync(() => {
+        captured.push(command);
+        return { sequence: 1, storedEvents: [] } as never;
+      }),
+    getThreadShell: (threadId) =>
+      Effect.succeed(
+        (groupId === undefined
+          ? { id: threadId }
+          : { id: threadId, group: { id: groupId, name: "Group" } }) as never,
+      ),
+    listThreadIdsByGroup: () => Effect.succeed(groupThreads),
+    getThreadRecords: noPendingRuntimeRequests,
+  });
+  return { captured, layer };
+};
+
+it.effect("stopping one thread of an `@` fan-out stops the other threads of its group", () =>
+  Effect.gen(function* () {
+    const { captured, layer } = stopOneOfGroup("at-abc");
+    yield* dispatchCommand({
+      type: "thread.stop",
+      commandId: CommandId.make("stop-1"),
+      threadId: ThreadId.make("thread-group-a"),
+    }).pipe(Effect.provide(layer));
+    const stopped = captured
+      .filter((command) => command.type === "thread.stop")
+      .map((command) => (command.type === "thread.stop" ? command.threadId : undefined));
+    // The thread the user stopped, then the other two of its group.
+    expect(stopped).toEqual([
+      ThreadId.make("thread-group-a"),
+      ThreadId.make("thread-group-b"),
+      ThreadId.make("thread-group-c"),
+    ]);
+    // Each other thread's stop has a command id of its own, so a retry cannot replay another's.
+    const ids = new Set(captured.map((command) => command.commandId));
+    expect(ids.size).toBe(3);
+  }).pipe(Effect.provide(layerIntakeTest)),
+);
+
+it.effect("a rejected or replayed thread.stop does not stop siblings of an `@` group", () =>
+  Effect.gen(function* () {
+    const groupThreads = [ThreadId.make("thread-group-a"), ThreadId.make("thread-group-b")];
+    const rejectedCaptured: OrchestrationV2ServerCommand[] = [];
+    const rejectedLayer = Layer.mock(ThreadManagementService.ThreadManagementService)({
+      dispatch: (command) => {
+        rejectedCaptured.push(command);
+        return Effect.fail({ _tag: "OrchestratorCommandRejectedError" } as never);
+      },
+      getThreadShell: (threadId) =>
+        Effect.succeed({ id: threadId, group: { id: "at-abc", name: "Group" } } as never),
+      listThreadIdsByGroup: () => Effect.succeed(groupThreads),
+      getThreadRecords: noPendingRuntimeRequests,
+    });
+    yield* dispatchCommand({
+      type: "thread.stop",
+      commandId: CommandId.make("stop-rejected"),
+      threadId: ThreadId.make("thread-group-a"),
+    }).pipe(Effect.provide(rejectedLayer), Effect.flip);
+    expect(rejectedCaptured).toHaveLength(1);
+
+    const replayedCaptured: OrchestrationV2ServerCommand[] = [];
+    const replayedLayer = Layer.mock(ThreadManagementService.ThreadManagementService)({
+      dispatch: (command) =>
+        Effect.sync(() => {
+          replayedCaptured.push(command);
+          return { sequence: 1, storedEvents: [], replayed: true } as never;
+        }),
+      getThreadShell: (threadId) =>
+        Effect.succeed({ id: threadId, group: { id: "at-abc", name: "Group" } } as never),
+      listThreadIdsByGroup: () => Effect.succeed(groupThreads),
+      getThreadRecords: noPendingRuntimeRequests,
+    });
+    yield* dispatchCommand({
+      type: "thread.stop",
+      commandId: CommandId.make("stop-replayed"),
+      threadId: ThreadId.make("thread-group-a"),
+    }).pipe(Effect.provide(replayedLayer));
+    expect(replayedCaptured).toHaveLength(1);
+  }).pipe(Effect.provide(layerIntakeTest)),
+);
+
+it.effect("force-stopping one thread of an `@` fan-out force-stops its siblings", () =>
+  Effect.gen(function* () {
+    const forceStopped: ThreadId[] = [];
+    const layer = Layer.mock(ThreadManagementService.ThreadManagementService)({
+      forceStopThread: (input) =>
+        Effect.sync(() => {
+          forceStopped.push(input.threadId);
+          return { threadId: input.threadId } as never;
+        }),
+      getThreadShell: (threadId) =>
+        Effect.succeed({ id: threadId, group: { id: "at-abc", name: "Group" } } as never),
+      listThreadIdsByGroup: () =>
+        Effect.succeed([ThreadId.make("thread-group-a"), ThreadId.make("thread-group-b")]),
+    });
+    yield* ThreadMessageIntake.forceStopThread({
+      threadId: ThreadId.make("thread-group-a"),
+    }).pipe(Effect.provide(layer));
+    expect(forceStopped).toEqual([
+      ThreadId.make("thread-group-a"),
+      ThreadId.make("thread-group-b"),
+    ]);
+  }).pipe(Effect.provide(layerIntakeTest)),
+);
+
+it.effect(
+  "stopping a thread of another kind of group, or of no group, stops only that thread",
+  () =>
+    Effect.gen(function* () {
+      for (const groupId of ["collab-abc", undefined]) {
+        const { captured, layer } = stopOneOfGroup(groupId);
+        yield* dispatchCommand({
+          type: "thread.stop",
+          commandId: CommandId.make(`stop-${groupId ?? "none"}`),
+          threadId: ThreadId.make("thread-group-a"),
+        }).pipe(Effect.provide(layer));
+        // A collaboration's lead stops its own tasks; a thread outside a group is stopped alone.
+        expect(captured).toHaveLength(1);
+      }
+    }).pipe(Effect.provide(layerIntakeTest)),
+);

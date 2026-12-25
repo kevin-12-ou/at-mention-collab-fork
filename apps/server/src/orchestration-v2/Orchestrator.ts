@@ -247,7 +247,9 @@ import {
 import { newGroupFor } from "./threadGroups.ts";
 import { planThreadDeletion } from "./ThreadDeletion.ts";
 import type * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
+import { COLLAB_COORDINATOR_TAG, COLLAB_SCARCE_LEAD_TAG } from "@t3tools/shared/atMentionCollab";
 import * as ServerSettings from "../serverSettings.ts";
+import { limitFallbackCommands } from "./usageLimitFallback.ts";
 import { limitRecoveryCommand } from "./usageLimitRecovery.ts";
 
 const isMessageQuestionAnswer = Schema.is(
@@ -625,6 +627,10 @@ export interface OrchestratorV2Shape {
   readonly findGuestShareThreadId: (
     shareId: GuestShareId,
   ) => Effect.Effect<ThreadId | null, OrchestratorV2Error>;
+  /** The threads not deleted that are in a group. */
+  readonly listThreadIdsByGroup: (
+    groupId: string,
+  ) => Effect.Effect<ReadonlyArray<ThreadId>, OrchestratorV2Error>;
   /** Titles of the given threads that exist, archived ones included. */
   readonly getThreadLinkMetadata: (
     threadIds: ReadonlyArray<ThreadId>,
@@ -4482,6 +4488,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       worktreePath: command.worktreePath,
       ...(command.toolOverrides === undefined ? {} : { toolOverrides: command.toolOverrides }),
       ...(group === undefined ? {} : { group }),
+      ...(command.tags === undefined ? {} : { tags: command.tags }),
       activeProviderThreadId: null,
       pullRequests: [],
       ...(command.linkOrigin === undefined ? {} : { linkOrigin: command.linkOrigin }),
@@ -5714,6 +5721,13 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
                     autoResume:
                       command.limitRecovery.autoResume ?? previousRecovery?.autoResume ?? false,
                     snooze: command.limitRecovery.snooze ?? previousRecovery?.snooze ?? false,
+                    // A later update for the same stopped run keeps the model it was switched to.
+                    ...(previousRecovery?.switchedTo === undefined
+                      ? {}
+                      : { switchedTo: previousRecovery.switchedTo }),
+                    ...(command.limitRecovery.switchedTo === undefined
+                      ? {}
+                      : { switchedTo: command.limitRecovery.switchedTo }),
                     requestId: command.commandId,
                   };
           return {
@@ -10971,19 +10985,25 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         ...(command.title === undefined ? {} : { title: command.title }),
         ordinal: (yield* subagentCount(command.parentThreadId)) + 1,
       });
+      const baseChildThread = makeSubagentChildThread({
+        parentThread: parentProjection.thread,
+        childThreadId,
+        parentNodeId: taskNodeId,
+        activeProviderThreadId: null,
+        providerInstanceId: command.modelSelection.instanceId,
+        modelSelection: command.modelSelection,
+        title: taskTitle,
+        now,
+        createdBy: command.createdBy,
+        creationSource: command.creationSource,
+      });
+      const coordinatorTags =
+        parentProjection.thread.tags?.includes(COLLAB_SCARCE_LEAD_TAG) === true
+          ? [...(baseChildThread.tags ?? []), COLLAB_COORDINATOR_TAG]
+          : baseChildThread.tags;
       const childThread: OrchestrationV2AppThread = {
-        ...makeSubagentChildThread({
-          parentThread: parentProjection.thread,
-          childThreadId,
-          parentNodeId: taskNodeId,
-          activeProviderThreadId: null,
-          providerInstanceId: command.modelSelection.instanceId,
-          modelSelection: command.modelSelection,
-          title: taskTitle,
-          now,
-          createdBy: command.createdBy,
-          creationSource: command.creationSource,
-        }),
+        ...baseChildThread,
+        ...(coordinatorTags === undefined ? {} : { tags: coordinatorTags }),
         runtimeMode: command.runtimeMode,
         interactionMode: command.interactionMode,
         ...(command.workspaceStrategy === undefined ? {} : { branch: null, worktreePath: null }),
@@ -17874,6 +17894,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             // Arming and settlement share this lock, including commits at the snapshot's timestamp.
             const settings = yield* serverSettings.getSettings.pipe(Effect.orDie);
             const now = yield* DateTime.now;
+            const fallbacks = settings.usageLimitFallbacks ?? [];
             const recoveries = yield* projectionStore
               .getLimitRecoveryCandidates({
                 threadId: thread.id,
@@ -17881,15 +17902,36 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
                 autoResume: settings.autoResumeLimitedThreads,
                 snooze: settings.snoozeLimitedThreads,
                 includePendingResumes: true,
+                ...(fallbacks.length === 0 ? {} : { switchable: true }),
               })
               .pipe(mapDispatchError(command));
             const recovery = recoveries[0];
+            const nowMs = DateTime.toEpochMillis(now);
+            const fallback =
+              recovery && fallbacks.length > 0
+                ? limitFallbackCommands(
+                    {
+                      id: recovery.id,
+                      status: recovery.status,
+                      latestRunId: recovery.latestRunId,
+                      usageLimitResetAt: recovery.usageLimitResetAt,
+                      modelSelection: recovery.modelSelection,
+                      limitRecovery: recovery.limitRecovery,
+                      archivedAt: recovery.archivedAt,
+                      settledOverride: recovery.settledOverride,
+                      pendingRuntimeRequest: recovery.pendingRuntimeRequest,
+                    },
+                    fallbacks,
+                    [],
+                    nowMs,
+                  )
+                : null;
             const arm =
               recovery &&
               limitRecoveryCommand(
                 recovery,
                 settings.autoResumeLimitedThreads,
-                DateTime.toEpochMillis(now),
+                nowMs,
                 settings.snoozeLimitedThreads,
               );
             const armed =
@@ -17898,6 +17940,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
               recovery.limitRecovery.resetAt === recovery.usageLimitResetAt;
             if (
               armed ||
+              (fallback !== null &&
+                recovery?.latestRunId != null &&
+                !(yield* stopReachedRun(command, thread.id, recovery.latestRunId))) ||
               (arm?.type === "thread.metadata.update" &&
                 arm.limitRecovery?.autoResume &&
                 !(yield* stopReachedRun(command, thread.id, arm.limitRecovery.runId)))
@@ -19757,6 +19802,11 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       return projectionStore
         .getThreadShell(threadId)
         .pipe(Effect.mapError((cause) => new OrchestratorProjectionError({ threadId, cause })));
+    }),
+    listThreadIdsByGroup: Effect.fn("OrchestratorV2.listThreadIdsByGroup")(function (groupId) {
+      return projectionStore
+        .listThreadIdsByGroup(groupId)
+        .pipe(Effect.mapError(shellProjectionError));
     }),
     findGuestShareThreadId: Effect.fn("OrchestratorV2.findGuestShareThreadId")(function (shareId) {
       return projectionStore

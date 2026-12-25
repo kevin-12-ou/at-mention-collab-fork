@@ -912,3 +912,62 @@ it.effect("requires provider management to send /logout through chat", () =>
     ]);
   }).pipe(Effect.scoped),
 );
+
+it.effect("requires provider management for @-mention and @@-collab /logout launches", () =>
+  Effect.gen(function* () {
+    const group = WsRpcGroup.omit(
+      ...[...WsRpcGroup.requests.keys()].filter(
+        (
+          tag,
+        ): tag is Exclude<
+          keyof typeof RPC_REQUIRED_SCOPES,
+          typeof ORCHESTRATION_V2_WS_METHODS.launchThread
+        > => tag !== ORCHESTRATION_V2_WS_METHODS.launchThread,
+      ),
+    );
+    const handled: string[] = [];
+    const handler = group.toLayerHandler(ORCHESTRATION_V2_WS_METHODS.launchThread, (input) =>
+      Effect.sync(() => {
+        handled.push(input.commandId);
+        return {} as never;
+      }),
+    );
+    const launchPayload = (commandId: string, text: string) => ({
+      commandId: CommandId.make(commandId),
+      projectId: ProjectId.make("project-1"),
+      title: "Launch",
+      modelSelection: { instanceId: ProviderInstanceId.make("codex"), model: "gpt-5" },
+      runtimeMode: "auto" as const,
+      interactionMode: "default" as const,
+      workspaceStrategy: { type: "root" as const },
+      initialMessage: { text, attachments: [] },
+    });
+    const operator = yield* RpcTest.makeClient(group).pipe(
+      Effect.provide(Layer.merge(handler, RpcAuthorization.layer([AuthOrchestrationOperateScope]))),
+    );
+    const launch = operator[ORCHESTRATION_V2_WS_METHODS.launchThread];
+    yield* launch(launchPayload("normal-at", "@codex hello"));
+    for (const [id, text] of [
+      ["plain-logout", "/logout"],
+      ["at-logout", "@codex /logout"],
+      ["collab-logout", "@@ @codex /logout"],
+      ["token-logout", "model:codex/gpt-5 /logout"],
+    ] as const) {
+      expect(yield* launch(launchPayload(id, text)).pipe(Effect.flip)).toMatchObject({
+        requiredPermission: AuthProvidersManageScope,
+      });
+    }
+    const manager = yield* RpcTest.makeClient(group).pipe(
+      Effect.provide(
+        Layer.merge(
+          handler,
+          RpcAuthorization.layer([AuthOrchestrationOperateScope, AuthProvidersManageScope]),
+        ),
+      ),
+    );
+    yield* manager[ORCHESTRATION_V2_WS_METHODS.launchThread](
+      launchPayload("manager-at-logout", "@codex /logout"),
+    );
+    expect(handled).toEqual(["normal-at", "manager-at-logout"]);
+  }).pipe(Effect.scoped),
+);

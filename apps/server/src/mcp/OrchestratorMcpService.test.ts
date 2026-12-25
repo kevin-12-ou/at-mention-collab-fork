@@ -4211,6 +4211,441 @@ describe("OrchestratorMcpService provider resolution", () => {
     }),
   );
 
+  it.effect("a collaboration lead cannot start more workers than its budget allows", () =>
+    Effect.gen(function* () {
+      const taskId = NodeId.make("node:collab-limit-task");
+      const driver = ProviderDriverKind.make("codex");
+      // The reviewer of these settings runs on a provider of its own.
+      const reviewerId = ProviderInstanceId.make("codex-collab-reviewer");
+      // Each task already started under the lead, finished ones included.
+      const startedTasks = (count: number) =>
+        Array.from({ length: count }, (_, index) => ({
+          id: NodeId.make(`node:collab-worker-${index}`),
+          threadId: parentThreadId,
+          origin: "app_owned",
+          childThreadId: null,
+          driver: "codex",
+          model: "gpt-5.4",
+          status: "completed",
+          result: null,
+        }));
+      // A review already started under the lead: the same task, on the reviewer's model.
+      const startedReviews = (count: number) =>
+        startedTasks(count).map((task) => ({
+          ...task,
+          model: "peer-second",
+          modelSelection: { instanceId: reviewerId, model: "reviewer-model" },
+        }));
+      const delegate = (
+        started: number,
+        options: {
+          tagged?: boolean;
+          retry?: boolean;
+          maxWorkers?: number;
+          /** The task is asked on the reviewer's model, so it counts as a review. */
+          on?: "review";
+          /** Reviews already started under the lead. */
+          startedReviews?: number;
+          /** Whether the user has replied to the lead's plan. */
+          replied?: boolean;
+        },
+      ) => {
+        const commands: Array<unknown> = [];
+        const task = {
+          id: taskId,
+          threadId: parentThreadId,
+          origin: "app_owned",
+          childThreadId,
+          providerInstanceId: codexInstanceId,
+          model: "gpt-5.4",
+          status: "running",
+          result: null,
+        };
+        const dependencies = Layer.mergeAll(
+          NodeServices.layer,
+          NodeCrypto.layer,
+          Layer.mock(ThreadManagementService.ThreadManagementService)({
+            hasReceipt: () => Effect.succeed(options.retry === true),
+            assertProviderInstanceEnabled: () => Effect.void,
+            getThreadRecords: (threadId) =>
+              Effect.succeed(
+                (threadId === parentThreadId
+                  ? {
+                      ...parentProjection([
+                        ...startedTasks(started),
+                        ...startedReviews(options.startedReviews ?? 0),
+                        ...(commands.length > 0 ? [task] : []),
+                      ]),
+                      // The task that started the thread, and the user's reply to the plan.
+                      messages:
+                        options.replied === true
+                          ? [{ role: "user" }, { role: "assistant" }, { role: "user" }]
+                          : [{ role: "user" }],
+                      thread: {
+                        ...parentProjection([]).thread,
+                        ...(options.tagged === true ? { tags: ["atMention.collab"] } : {}),
+                      },
+                    }
+                  : childProjection) as never,
+              ),
+            dispatch: (command) =>
+              Effect.sync(() => {
+                commands.push(command);
+                return {
+                  sequence: 1,
+                  storedEvents: [{ event: { type: "subagent.updated", payload: task } }],
+                } as never;
+              }),
+          }),
+          ServerSettings.layerTest({
+            atMention: {
+              // A reviewer of another provider, so a task on it is counted as a review.
+              defaultReviewer: { provider: reviewerId, model: "reviewer-model" },
+              ...(options.maxWorkers === undefined
+                ? {}
+                : { budget: { maxWorkers: options.maxWorkers } }),
+            },
+          }),
+          providerRegistryLayer([
+            {
+              ...providerSnapshot({ instanceId: codexInstanceId, driver, model: "gpt-5.4" }),
+              models: [
+                {
+                  slug: "gpt-5.4",
+                  name: "gpt-5.4",
+                  isCustom: false,
+                  capabilities: { optionDescriptors: [] },
+                },
+              ],
+            },
+            {
+              ...providerSnapshot({ instanceId: reviewerId, driver, model: "reviewer-model" }),
+              models: [
+                {
+                  slug: "reviewer-model",
+                  name: "reviewer-model",
+                  isCustom: false,
+                  capabilities: { optionDescriptors: [] },
+                },
+              ],
+            },
+          ]),
+          adapterRegistryLayer([codexInstanceId, reviewerId]),
+          Layer.mock(ProjectService.ProjectService)({ getById: () => Effect.succeedNone }),
+          Layer.mock(SecretRequests.SecretRequests)({}),
+          Layer.mock(RemoteDelegation.RemoteDelegation)({}),
+          Layer.mock(ScheduledTaskService.ScheduledTaskService)({}),
+        );
+        return Effect.gen(function* () {
+          const service = yield* OrchestratorMcpService.OrchestratorMcpService;
+          const outcome = yield* service
+            .delegateTask(scope, {
+              task: "Do the part.",
+              target: yield* decodeTarget(
+                options.on === "review"
+                  ? { providerInstanceId: reviewerId, model: "reviewer-model" }
+                  : {},
+              ),
+              mode: "async",
+              clientRequestId: `collab-limit-${started}-${options.tagged}-${options.retry}-${options.maxWorkers}-${options.on}-${options.startedReviews}-${options.replied}`,
+            })
+            .pipe(Effect.exit);
+          return { outcome, commands };
+        }).pipe(Effect.provide(layerOrchestratorService.pipe(Layer.provide(dependencies))));
+      };
+
+      // Until the user has replied to the plan, no task starts, whatever the budget.
+      const unapproved = yield* delegate(0, { tagged: true });
+      assert.isTrue(Exit.isFailure(unapproved.outcome), JSON.stringify(unapproved.outcome));
+      assert.include(JSON.stringify(unapproved.outcome), "not approved yet");
+      assert.lengthOf(unapproved.commands, 0);
+
+      // The budget is spent, so another task is refused, finished tasks counting too.
+      const refused = yield* delegate(3, { tagged: true, replied: true });
+      assert.isTrue(Exit.isFailure(refused.outcome), JSON.stringify(refused.outcome));
+      assert.include(JSON.stringify(refused.outcome), "budget");
+      assert.lengthOf(refused.commands, 0);
+
+      // A review is counted apart from the workers: with the worker budget spent, a task on
+      // the reviewer's model still starts, and so does a worker with the reviews spent.
+      const reviewBesideWorkers = yield* delegate(3, { tagged: true, on: "review", replied: true });
+      const workerBesideReviews = yield* delegate(1, {
+        tagged: true,
+        startedReviews: 2,
+        replied: true,
+      });
+      for (const accepted of [reviewBesideWorkers, workerBesideReviews]) {
+        assert.isTrue(Exit.isSuccess(accepted.outcome), JSON.stringify(accepted.outcome));
+        assert.lengthOf(accepted.commands, 1);
+      }
+
+      // With its own two reviews spent, a third review is refused, however few workers started.
+      const thirdReview = yield* delegate(0, {
+        tagged: true,
+        on: "review",
+        startedReviews: 2,
+        replied: true,
+      });
+      assert.isTrue(Exit.isFailure(thirdReview.outcome), JSON.stringify(thirdReview.outcome));
+      assert.include(JSON.stringify(thirdReview.outcome), "review");
+      assert.lengthOf(thirdReview.commands, 0);
+
+      // A retry of a task already accepted, a thread that leads no collaboration, a budget not yet
+      // spent, or one set higher: the task starts.
+      for (const [label, accepted] of [
+        ["retry", yield* delegate(3, { tagged: true, retry: true })],
+        ["untagged", yield* delegate(3, { tagged: false })],
+        ["under budget", yield* delegate(2, { tagged: true, replied: true })],
+        ["higher budget", yield* delegate(3, { tagged: true, maxWorkers: 4, replied: true })],
+      ] as const) {
+        assert.isTrue(
+          Exit.isSuccess(accepted.outcome),
+          `${label}: ${JSON.stringify(accepted.outcome)}`,
+        );
+        assert.lengthOf(accepted.commands, 1);
+      }
+    }),
+  );
+
+  it.effect(
+    "enforces scarce-lead handoff, coordinator budget without re-approval, server-continuation exclusion, createThreads block, preamble reviewer, native-subagent exclusion, and concurrent delegateTask serialization",
+    () =>
+      Effect.gen(function* () {
+        const driver = ProviderDriverKind.make("codex");
+        const reviewerId = ProviderInstanceId.make("codex-collab-reviewer");
+        const altReviewerId = ProviderInstanceId.make("codex-alt-reviewer");
+        const makeDeps = (cfg: {
+          readonly tags?: ReadonlyArray<string>;
+          readonly messages: ReadonlyArray<Record<string, unknown>>;
+          readonly initialSubagents?: ReadonlyArray<Record<string, unknown>>;
+          readonly maxWorkers?: number;
+          readonly delayDispatchMs?: number;
+        }) => {
+          const commands: Array<unknown> = [];
+          const subagents: Array<Record<string, unknown>> = [...(cfg.initialSubagents ?? [])];
+          const layer = Layer.mergeAll(
+            NodeServices.layer,
+            NodeCrypto.layer,
+            Layer.mock(ThreadManagementService.ThreadManagementService)({
+              hasReceipt: () => Effect.succeed(false),
+              assertProviderInstanceEnabled: () => Effect.void,
+              getThreadRecords: (threadId) =>
+                Effect.succeed(
+                  (threadId === parentThreadId
+                    ? {
+                        ...parentProjection(subagents as never),
+                        messages: cfg.messages,
+                        thread: {
+                          ...parentProjection([]).thread,
+                          ...(cfg.tags === undefined ? {} : { tags: cfg.tags }),
+                        },
+                      }
+                    : childProjection) as never,
+                ),
+              dispatch: (command) =>
+                Effect.gen(function* () {
+                  if (cfg.delayDispatchMs !== undefined) {
+                    yield* Effect.yieldNow;
+                  }
+                  commands.push(command);
+                  const createdTask = {
+                    id: NodeId.make(`node:collab-dyn-${commands.length}`),
+                    threadId: parentThreadId,
+                    origin: "app_owned",
+                    childThreadId,
+                    providerInstanceId: codexInstanceId,
+                    model: "gpt-5.4",
+                    modelSelection:
+                      command.type === "delegated_task.request"
+                        ? command.modelSelection
+                        : { instanceId: codexInstanceId, model: "gpt-5.4" },
+                    status: "running",
+                    result: null,
+                  };
+                  subagents.push(createdTask);
+                  return {
+                    sequence: commands.length,
+                    storedEvents: [{ event: { type: "subagent.updated", payload: createdTask } }],
+                  } as never;
+                }),
+            }),
+            ServerSettings.layerTest({
+              atMention: {
+                defaultReviewer: { provider: reviewerId, model: "reviewer-model" },
+                budget: { maxWorkers: cfg.maxWorkers ?? 2, maxReviewRounds: 1 },
+              },
+            }),
+            providerRegistryLayer([
+              {
+                ...providerSnapshot({ instanceId: codexInstanceId, driver, model: "gpt-5.4" }),
+                models: [
+                  {
+                    slug: "gpt-5.4",
+                    name: "gpt-5.4",
+                    isCustom: false,
+                    capabilities: { optionDescriptors: [] },
+                  },
+                ],
+              },
+              {
+                ...providerSnapshot({ instanceId: reviewerId, driver, model: "reviewer-model" }),
+                models: [
+                  {
+                    slug: "reviewer-model",
+                    name: "reviewer-model",
+                    isCustom: false,
+                    capabilities: { optionDescriptors: [] },
+                  },
+                ],
+              },
+              {
+                ...providerSnapshot({ instanceId: altReviewerId, driver, model: "alt-reviewer" }),
+                models: [
+                  {
+                    slug: "alt-reviewer",
+                    name: "alt-reviewer",
+                    isCustom: false,
+                    capabilities: { optionDescriptors: [] },
+                  },
+                ],
+              },
+            ]),
+            adapterRegistryLayer([codexInstanceId, reviewerId, altReviewerId]),
+            Layer.mock(ProjectService.ProjectService)({ getById: () => Effect.succeedNone }),
+            Layer.mock(SecretRequests.SecretRequests)({}),
+            Layer.mock(RemoteDelegation.RemoteDelegation)({}),
+            Layer.mock(ScheduledTaskService.ScheduledTaskService)({}),
+          );
+          return { commands, layer };
+        };
+
+        // 1. Server continuation message does NOT satisfy plan approval on a collab lead.
+        const serverCont = makeDeps({
+          tags: ["atMention.collab"],
+          messages: [
+            { role: "user", createdBy: "user", creationSource: "web" },
+            { role: "assistant" },
+            { role: "user", createdBy: "agent", creationSource: "server" },
+          ],
+        });
+        const contOutcome = yield* Effect.gen(function* () {
+          const service = yield* OrchestratorMcpService.OrchestratorMcpService;
+          return yield* service
+            .delegateTask(scope, { task: "Work", mode: "async", clientRequestId: "cont-1" })
+            .pipe(Effect.exit);
+        }).pipe(Effect.provide(layerOrchestratorService.pipe(Layer.provide(serverCont.layer))));
+        assert.isTrue(Exit.isFailure(contOutcome));
+        assert.include(JSON.stringify(contOutcome), "not approved yet");
+
+        // 2. Scarce lead: blocked before reply, allows 1 handoff after reply, blocks 2nd delegation.
+        const scarce = makeDeps({
+          tags: ["atMention.collab.scarce"],
+          messages: [{ role: "user" }, { role: "assistant" }, { role: "user" }],
+        });
+        const [scarceFirst, scarceSecond] = yield* Effect.gen(function* () {
+          const service = yield* OrchestratorMcpService.OrchestratorMcpService;
+          const first = yield* service
+            .delegateTask(scope, { task: "Handoff", mode: "async", clientRequestId: "scarce-1" })
+            .pipe(Effect.exit);
+          const second = yield* service
+            .delegateTask(scope, { task: "Extra", mode: "async", clientRequestId: "scarce-2" })
+            .pipe(Effect.exit);
+          return [first, second] as const;
+        }).pipe(Effect.provide(layerOrchestratorService.pipe(Layer.provide(scarce.layer))));
+        assert.isTrue(Exit.isSuccess(scarceFirst));
+        assert.isTrue(Exit.isFailure(scarceSecond));
+        assert.include(JSON.stringify(scarceSecond), "already handed off");
+
+        // 3. Coordinator: skips plan approval (1 user message), enforces maxWorkers, ignores native subagents, uses preamble Reviewer.
+        const coord = makeDeps({
+          tags: ["atMention.collab.coordinator"],
+          messages: [
+            {
+              role: "user",
+              text: `## 5. What to do after the workers finish\n  Reviewer: { providerInstanceId: "${altReviewerId}", model: "alt-reviewer", options: [] }`,
+            },
+          ],
+          initialSubagents: [
+            // Native subagent must NOT consume app_owned worker budget.
+            {
+              id: NodeId.make("node:native-1"),
+              threadId: parentThreadId,
+              origin: "native",
+              childThreadId: null,
+              driver: "codex",
+              model: "gpt-5.4",
+              status: "completed",
+              result: null,
+            },
+          ],
+          maxWorkers: 1,
+        });
+        const [coordWorker, coordReview, coordExtraWorker, coordCreateThreads] = yield* Effect.gen(
+          function* () {
+            const service = yield* OrchestratorMcpService.OrchestratorMcpService;
+            const w1 = yield* service
+              .delegateTask(scope, { task: "W1", mode: "async", clientRequestId: "coord-w1" })
+              .pipe(Effect.exit);
+            const r1 = yield* service
+              .delegateTask(scope, {
+                task: "R1",
+                target: yield* decodeTarget({
+                  providerInstanceId: altReviewerId,
+                  model: "alt-reviewer",
+                }),
+                mode: "async",
+                clientRequestId: "coord-r1",
+              })
+              .pipe(Effect.exit);
+            const w2 = yield* service
+              .delegateTask(scope, { task: "W2", mode: "async", clientRequestId: "coord-w2" })
+              .pipe(Effect.exit);
+            const ct = yield* service
+              .createThreads(scope, {
+                threads: [{ prompt: "Bypass" }],
+                clientRequestId: "coord-ct",
+              })
+              .pipe(Effect.exit);
+            return [w1, r1, w2, ct] as const;
+          },
+        ).pipe(Effect.provide(layerOrchestratorService.pipe(Layer.provide(coord.layer))));
+        assert.isTrue(Exit.isSuccess(coordWorker));
+        assert.isTrue(Exit.isSuccess(coordReview));
+        assert.isTrue(Exit.isFailure(coordExtraWorker));
+        assert.include(JSON.stringify(coordExtraWorker), "budget");
+        assert.isTrue(Exit.isFailure(coordCreateThreads));
+        assert.include(JSON.stringify(coordCreateThreads), "delegate_task");
+
+        // 4. Concurrent delegateTask calls cannot exceed maxWorkers (TOCTOU prevented).
+        const concurrent = makeDeps({
+          tags: ["atMention.collab"],
+          messages: [{ role: "user" }, { role: "assistant" }, { role: "user" }],
+          maxWorkers: 2,
+          delayDispatchMs: 1,
+        });
+        const outcomes = yield* Effect.gen(function* () {
+          const service = yield* OrchestratorMcpService.OrchestratorMcpService;
+          return yield* Effect.forEach(
+            [1, 2, 3, 4],
+            (n) =>
+              service
+                .delegateTask(scope, {
+                  task: `Concurrent ${n}`,
+                  mode: "async",
+                  clientRequestId: `concurrent-${n}`,
+                })
+                .pipe(Effect.exit),
+            { concurrency: "unbounded" },
+          );
+        }).pipe(Effect.provide(layerOrchestratorService.pipe(Layer.provide(concurrent.layer))));
+        const succeeded = outcomes.filter(Exit.isSuccess).length;
+        const failed = outcomes.filter(Exit.isFailure).length;
+        assert.equal(succeeded, 2);
+        assert.equal(failed, 2);
+        assert.lengthOf(concurrent.commands, 2);
+      }),
+  );
+
   describe("resolveRuntimeMode", () => {
     const muse = {
       modelSelection: { instanceId: ProviderInstanceId.make("muse"), model: "muse-model" },

@@ -3427,3 +3427,55 @@ it.effect.each([{ requested: "werkstatt/baseline", blocking: "werkstatt" }])(
       }).pipe(Effect.provide(harness.layer));
     }),
 );
+
+it.effect("persists tags and group when reusing an existing empty draft thread", () =>
+  Effect.gen(function* () {
+    const groupCommands: Array<unknown> = [];
+    const harness = makeHarness({
+      serverSettings: { threadGroupsEnabled: true },
+      dispatch: (command, dispatch) => {
+        if (command.type === "thread.group.set") {
+          groupCommands.push(command);
+          return Effect.succeed({ sequence: 0, storedEvents: [] } as never);
+        }
+        return dispatch(command);
+      },
+    });
+    yield* Effect.gen(function* () {
+      const launches = yield* ThreadLaunch.ThreadLaunchService;
+      const threads = yield* ThreadManagement.ThreadManagementService;
+      const draftThreadId = ThreadId.make("thread:reuse-tags-group");
+      yield* threads.dispatch({
+        type: "thread.create",
+        commandId: CommandId.make("create:reuse-tags-group"),
+        threadId: draftThreadId,
+        projectId,
+        title: "Draft",
+        modelSelection,
+        runtimeMode: "auto",
+        interactionMode: "default",
+        branch: null,
+        worktreePath: null,
+        createdBy: "user",
+        creationSource: "web",
+      });
+      const launched = yield* launches.launch({
+        ...launchInput({
+          command: "launch:reuse-tags-group",
+          thread: draftThreadId,
+          message: "Start collab",
+        }),
+        reuseExistingThread: true,
+        tags: ["atMention.collab"],
+        group: { id: "collab-reuse-1", name: "Collab: Draft" },
+      });
+      assert.deepEqual(launched.projection.thread.tags, ["atMention.collab"]);
+      assert.lengthOf(groupCommands, 1);
+      assert.deepInclude(groupCommands[0] as Record<string, unknown>, {
+        type: "thread.group.set",
+        threadId: draftThreadId,
+        group: { id: "collab-reuse-1", name: "Collab: Draft" },
+      });
+    }).pipe(Effect.provide(harness.layer));
+  }),
+);

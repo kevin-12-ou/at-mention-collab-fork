@@ -17,6 +17,7 @@ import {
   type ProviderDriverKind,
   type ProviderInteractionMode,
   type ThreadGroup,
+  ThreadTag,
   type ThreadToolOverrides,
   ProjectId,
   type RunId,
@@ -117,6 +118,8 @@ export interface ThreadLaunchInput {
   readonly toolOverrides?: ThreadToolOverrides;
   /** The group a new thread starts in. */
   readonly group?: ThreadGroup;
+  /** Tags a new thread starts with. */
+  readonly tags?: ReadonlyArray<string>;
   readonly workspaceStrategy: ThreadLaunchWorkspaceStrategy;
   readonly initialMessage?: ThreadLaunchInitialMessage;
   readonly importedNativeThread?: {
@@ -1649,6 +1652,7 @@ const make = Effect.gen(function* () {
               worktreePath: initialWorktreePath,
               ...(input.toolOverrides === undefined ? {} : { toolOverrides: input.toolOverrides }),
               ...(input.group === undefined ? {} : { group: input.group }),
+              ...(input.tags === undefined ? {} : { tags: input.tags }),
               ...(input.importedNativeThread === undefined
                 ? {}
                 : { importedNativeThread: input.importedNativeThread }),
@@ -1678,6 +1682,36 @@ const make = Effect.gen(function* () {
         .pipe(Effect.mapError(mapError(input, "resolve-project", threadId)));
       if (committedThread?.projectId !== input.projectId) {
         return yield* mapError(input, "resolve-project", threadId)("Project identity changed.");
+      }
+      if (input.reuseExistingThread === true) {
+        if (input.group !== undefined) {
+          const settings = yield* serverSettings.getSettings.pipe(
+            Effect.orElseSucceed(() => undefined),
+          );
+          if (settings?.threadGroupsEnabled === true) {
+            yield* threads
+              .dispatch({
+                type: "thread.group.set",
+                commandId: CommandId.make(`${input.commandId}:group`),
+                threadId,
+                group: input.group,
+              })
+              .pipe(Effect.mapError(mapError(input, "update-thread", threadId)));
+          }
+        }
+        if (input.tags !== undefined && input.tags.length > 0) {
+          for (const [index, tag] of input.tags.entries()) {
+            yield* threads
+              .dispatch({
+                type: "thread.tag.set",
+                commandId: CommandId.make(`${input.commandId}:tag:${index}`),
+                threadId,
+                tag: ThreadTag.make(tag),
+                tagged: true,
+              })
+              .pipe(Effect.mapError(mapError(input, "update-thread", threadId)));
+          }
+        }
       }
       let runId: RunId | null = null;
       let messageSequence: number | undefined;

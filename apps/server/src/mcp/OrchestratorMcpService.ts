@@ -12,6 +12,7 @@ import {
   type OrchestrationV2ForceStopThreadResult,
   type OrchestrationV2Run,
   type OrchestrationV2Subagent,
+  type AtMentionModel,
   type OrchestrationV2ThreadProjection,
   type OrchestrationV2ThreadShell,
   type OrchestrationV2ThreadLaunchWorkspaceStrategy,
@@ -74,6 +75,12 @@ import {
 } from "@t3tools/contracts";
 import { getProviderOptionCurrentValue, withLegacyUltracodeEffort } from "@t3tools/shared/model";
 import { backgroundWorkHoldsCompletion } from "@t3tools/shared/orchestrationV2PendingBackgroundWork";
+import {
+  COLLAB_ALL_TAGS,
+  COLLAB_COORDINATOR_TAG,
+  COLLAB_LEAD_TAG,
+  COLLAB_SCARCE_LEAD_TAG,
+} from "@t3tools/shared/atMentionCollab";
 import { runRanAfter } from "@t3tools/shared/orchestrationV2ThreadError";
 import { resolveProjectSettings } from "@t3tools/shared/projectSettings";
 import { resolveModelFavoriteSlug } from "@t3tools/shared/serverSettings";
@@ -94,6 +101,7 @@ import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Ref from "effect/Ref";
 import * as Schema from "effect/Schema";
+import * as Semaphore from "effect/Semaphore";
 import * as Stream from "effect/Stream";
 
 import * as ProviderAdapterRegistry from "../orchestration-v2/ProviderAdapterRegistry.ts";
@@ -319,6 +327,32 @@ export function threadManagementFailure(error: unknown): OrchestratorMcpFailure 
 // Without a reason, a Stop reads as the user's (see RUN_STOPPED_BY_USER_REASON).
 function agentStopReason(reason: string | undefined): string {
   return reason === undefined ? "Stopped by an agent" : `Stopped by an agent: ${reason}`;
+}
+
+function parsePreambleReviewer(
+  messages: ReadonlyArray<{ readonly role?: string; readonly text?: string }>,
+): { readonly found: boolean; readonly reviewer: AtMentionModel | undefined } {
+  const firstUserText = messages.find((message) => message.role === "user")?.text;
+  if (typeof firstUserText !== "string" || firstUserText.length === 0) {
+    return { found: false, reviewer: undefined };
+  }
+  const match =
+    /Reviewer:\s*\{\s*providerInstanceId:\s*("(?:\\.|[^"\\])*"),\s*model:\s*("(?:\\.|[^"\\])*")/u.exec(
+      firstUserText,
+    );
+  if (match?.[1] !== undefined && match[2] !== undefined) {
+    try {
+      const provider = JSON.parse(match[1]) as AtMentionModel["provider"];
+      const model = JSON.parse(match[2]) as string;
+      return { found: true, reviewer: { provider, model } };
+    } catch {
+      return { found: false, reviewer: undefined };
+    }
+  }
+  if (firstUserText.includes("## 5. What to do after the workers finish")) {
+    return { found: true, reviewer: undefined };
+  }
+  return { found: false, reviewer: undefined };
 }
 
 function errorMessage(error: unknown): string {
@@ -1633,6 +1667,88 @@ const make = Effect.gen(function* () {
     const parent = yield* loadCallerRecords(threadScope.thread.threadId, ["runs"]);
     return { scope: threadScope, parent } as const;
   });
+
+  const collabBudgetLocks = new Map<ThreadId, Semaphore.Semaphore>();
+  const withCollabLock = <A, E, R>(
+    parentThreadId: ThreadId,
+    effect: Effect.Effect<A, E, R>,
+  ): Effect.Effect<A, E, R> => {
+    let lock = collabBudgetLocks.get(parentThreadId);
+    if (lock === undefined) {
+      lock = Semaphore.makeUnsafe(1);
+      collabBudgetLocks.set(parentThreadId, lock);
+    }
+    return lock.withPermits(1)(effect);
+  };
+
+  /** Enforces plan approval and worker/review budgets on `@@` collaboration leads and coordinators. */
+  const assertCollabWorkerBudget = Effect.fn("OrchestratorMcpService.assertCollabWorkerBudget")(
+    function* (
+      parent: Pick<OrchestrationV2ThreadProjection, "thread">,
+      isRetry: boolean,
+      target: AtMentionModel | undefined,
+    ) {
+      if (isRetry) return;
+      const tags = parent.thread.tags ?? [];
+      const isScarceLead = tags.includes(COLLAB_SCARCE_LEAD_TAG);
+      const isCoordinator = tags.includes(COLLAB_COORDINATOR_TAG);
+      const isLead = tags.includes(COLLAB_LEAD_TAG);
+      if (!isLead && !isScarceLead && !isCoordinator) return;
+      const records = yield* threadManagement
+        .getThreadRecords(parent.thread.id, ["messages", "subagents"])
+        .pipe(Effect.mapError((error) => failure("orchestration_error", errorMessage(error))));
+      if (isLead || isScarceLead) {
+        // Server/agent continuations carry role "user" and must not satisfy human plan approval.
+        const userMessages = records.messages.filter(
+          (message) =>
+            message.role === "user" &&
+            message.createdBy !== "agent" &&
+            message.creationSource !== "server",
+        ).length;
+        if (userMessages < 2) {
+          return yield* failure(
+            "invalid_request",
+            "This collaboration's plan is not approved yet. Show the plan to the user and end your turn; tasks can be started after the user replies.",
+          );
+        }
+      }
+      const appSubagents = records.subagents.filter((task) => task.origin === "app_owned");
+      if (isScarceLead) {
+        if (appSubagents.length >= 1) {
+          return yield* failure(
+            "invalid_request",
+            "This scarce-model lead has already handed off to its coordinator. End your turn and let the coordinator run the plan.",
+          );
+        }
+        return;
+      }
+      const settings = yield* serverSettings.getSettings.pipe(
+        Effect.mapError(() => failure("orchestration_error", "Unable to read server settings.")),
+      );
+      const { budget, defaultReviewer } = settings.atMention;
+      const preamble = parsePreambleReviewer(records.messages);
+      const effectiveReviewer = preamble.found ? preamble.reviewer : defaultReviewer;
+      const isReview =
+        target !== undefined &&
+        effectiveReviewer !== undefined &&
+        effectiveReviewer.provider === target.provider &&
+        effectiveReviewer.model === target.model;
+      const onReviewer = (task: OrchestrationV2Subagent) =>
+        effectiveReviewer !== undefined &&
+        task.modelSelection?.instanceId === effectiveReviewer.provider &&
+        task.modelSelection.model === effectiveReviewer.model;
+      const limit = isReview ? budget.maxReviewRounds : budget.maxWorkers;
+      const started = appSubagents.filter((task) => onReviewer(task) === isReview).length;
+      if (started >= limit) {
+        return yield* failure(
+          "invalid_request",
+          isReview
+            ? `This collaboration has already had its ${limit} review${limit === 1 ? "" : "s"}, which is all its budget allows. Report to the user what the reviews found.`
+            : `This collaboration has started its ${limit} worker${limit === 1 ? "" : "s"}, which is all its budget allows. Finish the collaboration with what they returned, or ask the user to raise the budget.`,
+        );
+      }
+    },
+  );
 
   const resolveProjectTarget = (
     parent: Pick<OrchestrationV2ThreadProjection, "thread"> | undefined,
@@ -3201,12 +3317,23 @@ const make = Effect.gen(function* () {
       if (input.target !== undefined && environmentId !== undefined) {
         yield* requireCapability(callerScope);
         const scope = yield* requireThreadScope(callerScope, "delegate_task");
+        const parent = yield* loadThreadRecords(scope.thread.threadId, []);
+        const remoteRequestedTarget =
+          input.target.providerInstanceId !== undefined && input.target.model !== undefined
+            ? { provider: input.target.providerInstanceId, model: input.target.model }
+            : undefined;
         // The task's child runs as an ordinary thread there; this thread keeps the task.
-        const { taskId } = yield* remoteDelegation.delegate(scope, {
-          ...input,
-          ...(title === undefined ? {} : { title }),
-          target: { ...input.target, environmentId },
-        });
+        const { taskId } = yield* withCollabLock(
+          scope.thread.threadId,
+          Effect.gen(function* () {
+            yield* assertCollabWorkerBudget(parent, false, remoteRequestedTarget);
+            return yield* remoteDelegation.delegate(scope, {
+              ...input,
+              ...(title === undefined ? {} : { title }),
+              target: { ...input.target!, environmentId },
+            });
+          }),
+        );
         return yield* input.mode === "wait"
           ? awaitTask(scope, taskId, taskId, input.timeoutMs)
           : readTask(scope, taskId, false, true);
@@ -3250,6 +3377,10 @@ const make = Effect.gen(function* () {
         skipProjectEnablementFilter: isRetryOfAcceptedDelegation,
         skipAgentModeRefusal: isRetryOfAcceptedDelegation,
       });
+      const resolvedCollabTarget: AtMentionModel = {
+        provider: target.modelSelection.instanceId,
+        model: target.modelSelection.model,
+      };
       const runtimeMode = yield* resolveRuntimeMode(
         parent.thread.runtimeMode,
         input.runtimeMode,
@@ -3334,39 +3465,50 @@ const make = Effect.gen(function* () {
       // prepares, so a caller that goes away must not stop it in between.
       return yield* Effect.uninterruptibleMask((restore) =>
         Effect.gen(function* () {
-          // ThreadManagementService.dispatch is the chokepoint for this command
-          // type's own enablement check, using the same command id and its
-          // receipt-replay exemption, so no separate assert runs here.
-          const result = yield* threadManagement
-            .dispatch({
-              type: "delegated_task.request",
-              createdBy: "agent",
-              creationSource: "mcp",
-              commandId,
-              parentThreadId: scope.thread.threadId,
-              parentRunId: parentRun.id,
-              parentNodeId,
-              task: taskPrompt(input),
-              ...(title === undefined ? {} : { title }),
-              modelSelection: target.modelSelection,
-              runtimeMode,
-              interactionMode,
-              ...(workspaceStrategy === undefined ? {} : { workspaceStrategy }),
-              // Async delegations wake the parent on every child terminal; wait
-              // delegations deliver through the blocking tool call until `awaitTask`
-              // gives up the wait (timeout, cancelled call) and upgrades the wake.
-              completionWake: input.mode === "wait" ? "settled_only" : "always",
-            })
-            .pipe(
-              Effect.mapError((error) =>
-                error._tag === "ThreadManagementProviderInstanceDisabledError"
-                  ? threadManagementFailure(error)
-                  : failure(
-                      "orchestration_error",
-                      `Unable to create delegated task: ${userFacingDispatchErrorMessage(error) ?? errorMessage(error)}`,
-                    ),
-              ),
-            );
+          // Serialize collab budget check + dispatch per parent thread so concurrent calls cannot race.
+          const result = yield* withCollabLock(
+            scope.thread.threadId,
+            Effect.gen(function* () {
+              yield* assertCollabWorkerBudget(
+                parent,
+                isRetryOfAcceptedDelegation,
+                resolvedCollabTarget,
+              );
+              // ThreadManagementService.dispatch is the chokepoint for this command
+              // type's own enablement check, using the same command id and its
+              // receipt-replay exemption, so no separate assert runs here.
+              return yield* threadManagement
+                .dispatch({
+                  type: "delegated_task.request",
+                  createdBy: "agent",
+                  creationSource: "mcp",
+                  commandId,
+                  parentThreadId: scope.thread.threadId,
+                  parentRunId: parentRun.id,
+                  parentNodeId,
+                  task: taskPrompt(input),
+                  ...(title === undefined ? {} : { title }),
+                  modelSelection: target.modelSelection,
+                  runtimeMode,
+                  interactionMode,
+                  ...(workspaceStrategy === undefined ? {} : { workspaceStrategy }),
+                  // Async delegations wake the parent on every child terminal; wait
+                  // delegations deliver through the blocking tool call until `awaitTask`
+                  // gives up the wait (timeout, cancelled call) and upgrades the wake.
+                  completionWake: input.mode === "wait" ? "settled_only" : "always",
+                })
+                .pipe(
+                  Effect.mapError((error) =>
+                    error._tag === "ThreadManagementProviderInstanceDisabledError"
+                      ? threadManagementFailure(error)
+                      : failure(
+                          "orchestration_error",
+                          `Unable to create delegated task: ${userFacingDispatchErrorMessage(error) ?? errorMessage(error)}`,
+                        ),
+                  ),
+                );
+            }),
+          );
           const taskEvent = result.storedEvents.find(
             (stored) =>
               stored.event.type === "subagent.updated" &&
@@ -3628,6 +3770,16 @@ const make = Effect.gen(function* () {
     createThreads: Effect.fn("OrchestratorMcpService.createThreads")(
       function* (callerScope, input) {
         const { scope, parent } = yield* loadThreadCaller(callerScope, "create_threads");
+        if (
+          parent.thread.tags?.some((tag) =>
+            (COLLAB_ALL_TAGS as ReadonlyArray<string>).includes(tag),
+          ) === true
+        ) {
+          return yield* failure(
+            "invalid_request",
+            "Collaboration leads and coordinators must use delegate_task instead of create_threads so plan approval and worker budgets are enforced.",
+          );
+        }
         const parentRun = ThreadManagementService.latestActiveRun(parent);
         if (
           parentRun === undefined ||

@@ -3,6 +3,7 @@ import { appendUserInputAttachmentPaths } from "../provider/userInputAttachments
 import {
   AuthProvidersManageScope,
   type ChatAttachment,
+  CommandId,
   type OrchestrationV2Command,
 } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
@@ -140,6 +141,32 @@ export const dispatchCommand = Effect.fn("ThreadMessageIntake.dispatchCommand")(
         ? yield* withQueuedAttachmentsOnSignOutText(incoming)
         : incoming;
   const threads = yield* ThreadManagement.ThreadManagementService;
+  if (command.type === "thread.stop") {
+    const result = yield* threads.dispatch(command);
+    // Stopping one thread of an `@` fan-out stops the whole group after the primary stop succeeds.
+    if (result.replayed !== true) {
+      const groupId = (yield* threads.getThreadShell(command.threadId))?.group?.id;
+      if (groupId !== undefined && groupId.startsWith("at-")) {
+        const siblings = (yield* threads.listThreadIdsByGroup(groupId)).filter(
+          (threadId) => threadId !== command.threadId,
+        );
+        yield* Effect.forEach(
+          siblings,
+          (threadId) =>
+            threads
+              .dispatch({
+                type: "thread.stop",
+                commandId: CommandId.make(`${command.commandId}:group-stop:${threadId}`),
+                threadId,
+                ...(command.reason === undefined ? {} : { reason: command.reason }),
+              })
+              .pipe(Effect.ignore),
+          { discard: true },
+        );
+      }
+    }
+    return result;
+  }
   if (command.type === "runtime-request.respond" && command.attachmentsByQuestionId) {
     const config = yield* ServerConfig.ServerConfig;
     const incomingByQuestionId = command.attachmentsByQuestionId;
@@ -279,6 +306,27 @@ export const dispatchCommand = Effect.fn("ThreadMessageIntake.dispatchCommand")(
           : Effect.void,
       ),
     );
+});
+
+export const forceStopThread = Effect.fn("ThreadMessageIntake.forceStopThread")(function* (
+  input: Parameters<ThreadManagement.ThreadManagementService["Service"]["forceStopThread"]>[0],
+) {
+  const threads = yield* ThreadManagement.ThreadManagementService;
+  const result = yield* threads.forceStopThread(input);
+  const groupId = (yield* threads
+    .getThreadShell(input.threadId)
+    .pipe(Effect.orElseSucceed(() => null)))?.group?.id;
+  if (groupId !== undefined && groupId.startsWith("at-")) {
+    const siblings = (yield* threads
+      .listThreadIdsByGroup(groupId)
+      .pipe(Effect.orElseSucceed(() => []))).filter((threadId) => threadId !== input.threadId);
+    yield* Effect.forEach(
+      siblings,
+      (threadId) => threads.forceStopThread({ ...input, threadId }).pipe(Effect.ignore),
+      { discard: true },
+    );
+  }
+  return result;
 });
 
 export const sendToThread = Effect.fn("ThreadMessageIntake.sendToThread")(function* (

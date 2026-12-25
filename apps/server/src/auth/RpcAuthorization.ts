@@ -38,6 +38,7 @@ import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 import * as Layer from "effect/Layer";
 import type * as RpcGroup from "effect/rpc/RpcGroup";
+import { parseLeadingMentions } from "@t3tools/shared/atMention";
 import { isProviderSignOutPrompt } from "../orchestration-v2/CommandPolicy.ts";
 
 type WsRpcMethod = RpcGroup.Rpcs<typeof WsRpcGroup>["_tag"];
@@ -311,7 +312,13 @@ const decodeSecretRequestAnswer = Schema.decodeUnknownSync(SecretRequestAnswerIn
 const sendsProviderSignOutPrompt = (method: string, payload: unknown): boolean => {
   if (method === ORCHESTRATION_V2_WS_METHODS.launchThread) {
     const message = (payload as OrchestrationV2ThreadLaunchInput).initialMessage;
-    return message !== undefined && isProviderSignOutPrompt(message);
+    if (message === undefined) return false;
+    if (isProviderSignOutPrompt(message)) return true;
+    const parsed = parseLeadingMentions(message.text);
+    return (
+      parsed.mode !== "none" &&
+      isProviderSignOutPrompt({ text: parsed.prompt, attachments: message.attachments })
+    );
   }
   if (method !== ORCHESTRATION_V2_WS_METHODS.dispatchCommand) return false;
   const command = payload as OrchestrationV2Command;
