@@ -18,6 +18,7 @@ import type {
   ThreadId,
   TurnItemId,
 } from "@t3tools/contracts";
+import { COLLAB_ALL_TAGS } from "@t3tools/shared/atMentionCollab";
 import { backgroundWorkHoldsCompletion } from "@t3tools/shared/orchestrationV2PendingBackgroundWork";
 import { runRanAfter } from "@t3tools/shared/orchestrationV2ThreadError";
 import * as DateTime from "effect/DateTime";
@@ -65,9 +66,18 @@ export function makeSubagentChildThread(input: {
 }): OrchestrationV2AppThread {
   // The remote parent delegated the parent thread, not its subagents.
   // Nor does a subagent take part in its parent's move.
-  const { delegatedFrom: _delegatedFrom, handoff: _handoff, ...inherited } = input.parentThread;
+  const {
+    delegatedFrom: _delegatedFrom,
+    handoff: _handoff,
+    tags: parentTags,
+    ...inherited
+  } = input.parentThread;
+  const inheritedTags = parentTags?.filter(
+    (tag) => !(COLLAB_ALL_TAGS as ReadonlyArray<string>).includes(tag),
+  );
   return {
     ...inherited,
+    ...(inheritedTags === undefined || inheritedTags.length === 0 ? {} : { tags: inheritedTags }),
     createdBy: input.createdBy,
     creationSource: input.creationSource,
     id: input.childThreadId,

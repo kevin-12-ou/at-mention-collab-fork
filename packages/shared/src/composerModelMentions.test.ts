@@ -4,6 +4,7 @@ import {
   collectComposerModelMentions,
   formatComposerModelMention,
   rankComposerModelMentions,
+  rankComposerModelMentionsWithQuery,
 } from "./composerModelMentions.ts";
 
 const models = [
@@ -63,6 +64,24 @@ describe("rankComposerModelMentions", () => {
 
   it.each(["g", "pus"])("does not offer models whose words only contain @%s", (query) => {
     expect(rank(query)).toEqual([]);
+  });
+
+  it("matches model slugs and reports the normalized query used for ranking", () => {
+    const withSlug = [
+      {
+        id: "zcode:glm5.4",
+        name: "GLM 5.4",
+        slug: "new-provider-2\\glm5.4",
+        driverKind: "zcode",
+        providerDisplayName: "ZCode",
+      },
+    ];
+    expect(
+      rankComposerModelMentions(withSlug, "glm5.4", (model) => model).map((model) => model.id),
+    ).toEqual(["zcode:glm5.4"]);
+    const detailed = rankComposerModelMentionsWithQuery(models, "claude-opus", (model) => model);
+    expect(detailed.query).toBe("claude opus");
+    expect(detailed.items.map((model) => model.id)).toEqual(["opencode:opus", "claude:opus"]);
   });
 });
 

@@ -508,6 +508,11 @@ export const OrchestrationV2LimitRecovery = Schema.Struct({
   resetAt: IsoDateTime,
   autoResume: Schema.Boolean,
   snooze: Schema.optional(Schema.Boolean),
+  /**
+   * The model this run was switched to when its own ran out of usage. Set once per stopped
+   * run, so the thread moves on instead of waiting for the reset, and does not switch twice.
+   */
+  switchedTo: Schema.optionalKey(ModelSelection),
 });
 export type OrchestrationV2LimitRecovery = typeof OrchestrationV2LimitRecovery.Type;
 
@@ -516,12 +521,14 @@ export const OrchestrationV2LimitRecoveryUpdate = Schema.Struct({
   resetAt: IsoDateTime,
   autoResume: Schema.optional(Schema.Boolean),
   snooze: Schema.optional(Schema.Boolean),
+  switchedTo: Schema.optionalKey(ModelSelection),
 }).check(
   Schema.makeFilter(
     (update) =>
       update.autoResume !== undefined ||
       update.snooze !== undefined ||
-      "A recovery update must include autoResume or snooze.",
+      update.switchedTo !== undefined ||
+      "A recovery update must include autoResume, snooze, or switchedTo.",
   ),
 );
 export type OrchestrationV2LimitRecoveryUpdate = typeof OrchestrationV2LimitRecoveryUpdate.Type;
@@ -3712,6 +3719,8 @@ export const OrchestrationV2Command = Schema.Union([
     toolOverrides: Schema.optional(ThreadToolOverrides),
     /** The group the new thread starts in. Ignored while Thread groups is off. */
     group: Schema.optional(ThreadGroup),
+    /** Tags the new thread starts with. The server sets internal ones; clients leave it out. */
+    tags: Schema.optional(StoredThreadTags),
     /** Only the server sets this; a client's thread.create never carries one. */
     linkOrigin: Schema.optional(OrchestrationV2LinkOrigin),
     /** Only the server sets this, with `linkOrigin`, for a linked environment's delegated task. */

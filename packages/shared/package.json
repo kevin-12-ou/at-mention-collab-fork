@@ -340,6 +340,22 @@
       "types": "./src/composerTrigger.ts",
       "import": "./src/composerTrigger.ts"
     },
+    "./composer-model-mentions": {
+      "types": "./src/composerModelMentions.ts",
+      "import": "./src/composerModelMentions.ts"
+    },
+    "./model-search": {
+      "types": "./src/modelSearch.ts",
+      "import": "./src/modelSearch.ts"
+    },
+    "./atMention": {
+      "types": "./src/atMention.ts",
+      "import": "./src/atMention.ts"
+    },
+    "./atMentionCollab": {
+      "types": "./src/atMentionCollab.ts",
+      "import": "./src/atMentionCollab.ts"
+    },
     "./triagePrompt": {
       "types": "./src/triagePrompt.ts",
       "import": "./src/triagePrompt.ts"

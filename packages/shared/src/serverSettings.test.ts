@@ -734,3 +734,43 @@ describe("resolveSpeechPostProcessingModelSelection", () => {
     ).toBeNull();
   });
 });
+
+describe("applyServerSettingsPatch atMention and usageLimitFallbacks", () => {
+  it("replaces atMention and usageLimitFallbacks whole and preserves them when omitted", () => {
+    const initial = applyServerSettingsPatch(DEFAULT_SERVER_SETTINGS, {
+      atMention: {
+        ...DEFAULT_SERVER_SETTINGS.atMention,
+        defaultLead: { provider: ProviderInstanceId.make("zcode"), model: "glm5.4" },
+        aliases: { myglm: "zcode", myds: "dsh" },
+        budget: { maxWorkers: 2, maxReviewRounds: 1, maxWallClockMinutes: 45 },
+      },
+      usageLimitFallbacks: [
+        {
+          from: "zcode",
+          to: { provider: ProviderInstanceId.make("dsh"), model: "deepseek-v4.1-flash" },
+        },
+      ],
+    });
+    expect(initial.atMention.defaultLead?.model).toBe("glm5.4");
+    expect(initial.atMention.aliases).toEqual({ myglm: "zcode", myds: "dsh" });
+    expect(initial.usageLimitFallbacks).toHaveLength(1);
+
+    // Unrelated patches leave both blocks untouched.
+    const unrelated = applyServerSettingsPatch(initial, { defaultAutoPull: true });
+    expect(unrelated.atMention).toEqual(initial.atMention);
+    expect(unrelated.usageLimitFallbacks).toEqual(initial.usageLimitFallbacks);
+
+    // Whole replacement clears removed roles, aliases, and fallback rules.
+    const replaced = applyServerSettingsPatch(initial, {
+      atMention: {
+        ...DEFAULT_SERVER_SETTINGS.atMention,
+        aliases: { myds: "dsh" },
+      },
+      usageLimitFallbacks: [],
+    });
+    expect(replaced.atMention.defaultLead).toBeUndefined();
+    expect(replaced.atMention.aliases).toEqual({ myds: "dsh" });
+    expect(replaced.atMention.budget).toEqual(DEFAULT_SERVER_SETTINGS.atMention.budget);
+    expect(replaced.usageLimitFallbacks).toEqual([]);
+  });
+});

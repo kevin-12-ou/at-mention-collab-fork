@@ -414,6 +414,9 @@ export function applyServerSettingsPatch(
     projectAgentBrowserAccessOverrides: _legacyBrowserAccess,
     projectAutoPullOverrides: _legacyAutoPull,
     projectScriptOverrides: _legacyScripts,
+    // Whole replacement: deepMerge would keep cleared roles, options, or removed aliases.
+    atMention: atMentionPatch,
+    usageLimitFallbacks: usageLimitFallbacksPatch,
     ...patchForMerge
   } = patch;
   const currentBackgroundActivity = normalizeServerBackgroundActivitySettings(current);
@@ -607,6 +610,10 @@ export function applyServerSettingsPatch(
       : {}),
     ...(patch.fallbackModelSelection !== undefined
       ? { fallbackModelSelection: patch.fallbackModelSelection }
+      : {}),
+    ...(atMentionPatch !== undefined ? { atMention: atMentionPatch } : {}),
+    ...(usageLimitFallbacksPatch !== undefined
+      ? { usageLimitFallbacks: usageLimitFallbacksPatch }
       : {}),
     ...(patch.speechPostProcessingModelSelection !== undefined
       ? { speechPostProcessingModelSelection: patch.speechPostProcessingModelSelection }

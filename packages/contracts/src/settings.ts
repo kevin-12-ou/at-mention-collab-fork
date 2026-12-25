@@ -1451,6 +1451,90 @@ export const CloudSpeechCredentials = Schema.Struct({
   elevenlabs: CloudSpeechCredential,
 });
 
+/** One model a collaboration setting names, the same shape as a favorite, with its options. */
+export const AtMentionModel = Schema.Struct({
+  provider: ProviderInstanceId,
+  model: TrimmedNonEmptyString,
+  /** The model's options, such as its thinking effort. Left out, the model's default is used. */
+  options: Schema.optionalKey(ProviderOptionSelections),
+});
+export type AtMentionModel = typeof AtMentionModel.Type;
+
+/** How far a `@@` collaboration may go before it stops and hands the rest to the user. */
+export const AtMentionBudget = Schema.Struct({
+  /** The most worker threads one collaboration starts. */
+  maxWorkers: Schema.Int.check(Schema.isGreaterThan(0)).pipe(
+    Schema.withDecodingDefault(Effect.succeed(3)),
+  ),
+  /** The most times a reviewer may send work back. */
+  maxReviewRounds: Schema.Int.check(Schema.isGreaterThanOrEqualTo(0)).pipe(
+    Schema.withDecodingDefault(Effect.succeed(2)),
+  ),
+  /** The most minutes a collaboration runs before it stops where it is. */
+  maxWallClockMinutes: Schema.Int.check(Schema.isGreaterThan(0)).pipe(
+    Schema.withDecodingDefault(Effect.succeed(90)),
+  ),
+});
+export type AtMentionBudget = typeof AtMentionBudget.Type;
+
+/**
+ * Fallback rule when a thread's model runs out of usage: switches to `to` (and `then` in order)
+ * instead of waiting for reset. `from` is `provider` or `provider:modelGlob`; first match wins.
+ */
+export const UsageLimitFallback = Schema.Struct({
+  from: TrimmedNonEmptyString,
+  to: AtMentionModel,
+  // oxlint-disable-next-line unicorn/no-thenable -- UsageLimitFallback schema field is named "then"
+  then: Schema.optionalKey(Schema.Array(AtMentionModel).check(Schema.isMinLength(1))),
+});
+export type UsageLimitFallback = typeof UsageLimitFallback.Type;
+
+/**
+ * Defaults for `@@` collaborations, used where the message names no model for a role. Each
+ * role may name its model as `@alias` text in the message; these fill what it leaves out.
+ */
+export const AtMentionSettings = Schema.Struct({
+  /** Runs the lead when the message's first mention is the collab marker alone. */
+  defaultLead: Schema.optionalKey(AtMentionModel),
+  /** The models workers use, in the order the lead assigns them. */
+  defaultWorkers: Schema.Array(AtMentionModel).pipe(Schema.withDecodingDefault(Effect.succeed([]))),
+  /** Reviews every worker's change. Must differ from the workers' models. */
+  defaultReviewer: Schema.optionalKey(AtMentionModel),
+  /**
+   * The models that may review when the default reviewer is also a worker. Only these are
+   * picked from, so a model the user does not want never reviews by default. Empty means the
+   * lead reviews the change itself in that case.
+   */
+  reviewerCandidates: Schema.Array(AtMentionModel).pipe(
+    Schema.withDecodingDefault(Effect.succeed([])),
+  ),
+  /**
+   * Models that only plan. A lead on one writes the plan and the contracts, then hands the
+   * run to `defaultCoordinator`. Each is `provider` or `provider:modelGlob`.
+   */
+  scarceModels: Schema.Array(TrimmedNonEmptyString).pipe(
+    Schema.withDecodingDefault(Effect.succeed([])),
+  ),
+  /** Takes over a collaboration its scarce lead planned. */
+  defaultCoordinator: Schema.optionalKey(AtMentionModel),
+  /**
+   * The model that does the main work when the lead judges the task complex. The lead picks
+   * between it and the default workers at triage.
+   */
+  complexWorker: Schema.optionalKey(AtMentionModel),
+  /** Off turns the leading `@` and `@@` mentions into plain text, as they were before. */
+  enabled: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(true))),
+  /**
+   * Extra aliases for `@` words, each `provider` or `provider:modelGlob`. They are merged into
+   * the built-in ones, so one entry adds a word and an entry of the same name replaces it.
+   */
+  aliases: Schema.Record(TrimmedNonEmptyString, TrimmedNonEmptyString).pipe(
+    Schema.withDecodingDefault(Effect.succeed({})),
+  ),
+  budget: AtMentionBudget.pipe(Schema.withDecodingDefault(Effect.succeed({}))),
+});
+export type AtMentionSettings = typeof AtMentionSettings.Type;
+
 export const ServerSettings = Schema.Struct({
   // Null means unmigrated; empty is authoritative and must not resurrect cleared preferences.
   favorites: Schema.NullOr(ModelFavorites).pipe(Schema.withDecodingDefault(Effect.succeed(null))),
@@ -1582,6 +1666,12 @@ export const ServerSettings = Schema.Struct({
    * groups and refuses agent edits; threads keep their group.
    */
   threadGroupsEnabled: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(false))),
+  /** Defaults for `@@` collaborations started by a message's leading mentions. */
+  atMention: AtMentionSettings.pipe(Schema.withDecodingDefault(Effect.succeed({}))),
+  /** Where a thread goes on when its model runs out of usage. Empty waits for the reset. */
+  usageLimitFallbacks: Schema.Array(UsageLimitFallback).pipe(
+    Schema.withDecodingDefault(Effect.succeed([])),
+  ),
   /** Beta: durable workflows from the workflows folder of the T3 home. Off runs none of them. */
   workflowsEnabled: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(false))),
   /** Skipped top-level runs kept per workflow; older ones are deleted. */
@@ -2300,6 +2390,9 @@ export const ServerSettingsPatch = Schema.Struct({
   hideTaggedThreads: Schema.optionalKey(Schema.Boolean),
   guestSharingEnabled: Schema.optionalKey(Schema.Boolean),
   threadGroupsEnabled: Schema.optionalKey(Schema.Boolean),
+  // Whole replacement: callers send the complete AtMentionSettings block.
+  atMention: Schema.optionalKey(AtMentionSettings),
+  usageLimitFallbacks: Schema.optionalKey(Schema.Array(UsageLimitFallback)),
   workflowsEnabled: Schema.optionalKey(Schema.Boolean),
   workflowSkippedRunsKept: Schema.optionalKey(WorkflowSkippedRunsKept),
   promptSuggestionsEnabled: Schema.optionalKey(Schema.Boolean),
