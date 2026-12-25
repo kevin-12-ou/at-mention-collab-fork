@@ -1,27 +1,18 @@
-<p align="center">
-  <a href="https://t3.codes">
-    <img src="./assets/prod/t3-black-web-icon-192x192.png" width="80" height="80" alt="T3 Code logo" />
-  </a>
-</p>
+# Unofficial Multi-Agent Collaboration Fork (Based on T3 Code)
 
-<h1 align="center">T3 Code</h1>
+> **Unofficial Fork Notice:** This repository is an **unofficial personal fork** based on the MIT-licensed [T3 Code](https://github.com/pingdotgg/t3code) source code (`v0.1.16`), created as a reference prototype for `@` parallel fan-out, `@@` plan-gated multi-agent collaboration, and usage-limit fallback chains.
+>
+> This fork is **not affiliated with, endorsed by, sponsored by, or maintained by T3 Tools, Inc.** All T3 Code names, logos, wordmarks, and branding remain the property of T3 Tools, Inc. (see [TRADEMARK.md](./TRADEMARK.md)). For the official project and downloads, visit [github.com/pingdotgg/t3code](https://github.com/pingdotgg/t3code).
 
-<p align="center">The open-source control plane for coding agents.</p>
+## Fork Prototype Highlights (`feat/at-mention-public`)
 
-<p align="center">
-  <a href="https://t3.codes/download"><strong>Download</strong></a> ·
-  <a href="https://apps.apple.com/us/app/t3-code-remote-claude-more/id6787819824">iOS</a> ·
-  <a href="https://play.google.com/store/apps/details?id=com.t3tools.t3code">Android</a> ·
-  <a href="https://app.t3.codes">Web</a> ·
-  <a href="./docs/README.md">Docs</a> ·
-  <a href="https://discord.gg/jn4EGJjrvv">Discord</a>
-</p>
+- **Server-side leading `@` fan-out**: Fan out a prompt to multiple models in a shared thread group (desktop and mobile) and stop sibling threads together.
+- **Plan-gated `@@` multi-agent collaboration**: Server-enforced plan approval gate, independent worker/review budgets, distinct reviewer selection, and optional scarce-lead handoff.
+- **Usage-limit fallback chains**: Proactive usage-budget selection and reactive multi-step fallback rules under **Settings → Threads**.
 
-<p align="center">
-  <a href="https://t3.codes">
-    <img src="./.github/readme/hero.webp" width="100%" alt="T3 Code on desktop with a finished Claude thread, next to the phone app asking to approve a command from Codex" />
-  </a>
-</p>
+---
+
+_The original upstream README follows below for reference:_
 
 T3 Code runs the coding agents on your machine and gives them one fast interface. Start a thread at your desk, then approve the next step from your phone.
 

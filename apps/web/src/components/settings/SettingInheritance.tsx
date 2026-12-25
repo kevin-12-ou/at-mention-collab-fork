@@ -64,6 +64,7 @@ function formatValue(
   key: keyof ServerSettings,
   value: unknown,
   resolve: MessageResolver = m,
+  field?: SettingField,
 ): string {
   if (value === null || value === undefined) {
     return key === "pullRequestMergeMethod"
@@ -131,6 +132,32 @@ function formatValue(
     if (key === "backgroundActivity" && "profile" in value && typeof value.profile === "string") {
       const label = BACKGROUND_ACTIVITY_PROFILE_LABELS[value.profile];
       return label ? resolve(label) : value.profile;
+    }
+    if (
+      key === "atMention" &&
+      field === "budget" &&
+      "maxWorkers" in value &&
+      typeof value.maxWorkers === "number" &&
+      "maxReviewRounds" in value &&
+      typeof value.maxReviewRounds === "number" &&
+      "maxWallClockMinutes" in value &&
+      typeof value.maxWallClockMinutes === "number"
+    ) {
+      return resolve(
+        msg`${{ workers: value.maxWorkers }} · ${{ rounds: value.maxReviewRounds }} · ${{ minutes: value.maxWallClockMinutes }}m`,
+      );
+    }
+    if (key === "atMention" && field === "aliases") {
+      const count = Object.keys(value).length;
+      return resolve(
+        msg`${plural(
+          { count },
+          {
+            one: part`${{ count }} item`,
+            other: part`${{ count }} items`,
+          },
+        )}`,
+      );
     }
     if ("model" in value && typeof value.model === "string") return value.model;
     if ("mode" in value && typeof value.mode === "string") {
@@ -201,7 +228,7 @@ export function settingInheritanceLayers(
       label: resolve(msg("Project")),
       value:
         source === "project"
-          ? formatValue(key, pick(target.settings[key]), resolve)
+          ? formatValue(key, pick(target.settings[key]), resolve, field)
           : resolve(msg("Inherits")),
       effective: source === "project",
       set: source === "project",
@@ -210,7 +237,9 @@ export function settingInheritanceLayers(
   layers.push({
     key: "environment",
     label: target.label,
-    value: environmentSet ? formatValue(key, environmentValue, resolve) : resolve(msg("Inherits")),
+    value: environmentSet
+      ? formatValue(key, environmentValue, resolve, field)
+      : resolve(msg("Inherits")),
     effective: source === "environment" && environmentSet,
     set: environmentSet,
   });
@@ -220,7 +249,7 @@ export function settingInheritanceLayers(
       label: "t3.json",
       value:
         source === "t3.json"
-          ? formatValue(key, pick(target.settings[key]), resolve)
+          ? formatValue(key, pick(target.settings[key]), resolve, field)
           : resolve(msg("Inherits")),
       effective: source === "t3.json",
       set: source === "t3.json",
@@ -231,7 +260,7 @@ export function settingInheritanceLayers(
   layers.push({
     key: "built-in",
     label: resolve(msg({ context: "built-in default value" })`Default`),
-    value: formatValue(key, builtIn, resolve),
+    value: formatValue(key, builtIn, resolve, field),
     effective: source === "environment" && !environmentSet,
     set: true,
   });
@@ -551,6 +580,7 @@ export function SettingInheritance({
                                     field,
                                   ),
                                   messages,
+                                  field,
                                 )
                               : null}
                           </span>

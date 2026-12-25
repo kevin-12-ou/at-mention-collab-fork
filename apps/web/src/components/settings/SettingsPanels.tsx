@@ -71,6 +71,7 @@ import { useScopedModelDisabledReason } from "./useScopedModelAvailability";
 import { useOptionalSettingsScope, useSettingsScope } from "./SettingsScopeContext";
 import { scopedIdleCompaction } from "./scopedSettings";
 import { ProjectDefaultsSettings } from "./ProjectDefaultsSettings";
+import { AtMentionSettingsSection, UsageLimitFallbacksRow } from "./AtMentionSettingsSection";
 import { ThreadTitleInstructionsSettings } from "./ThreadTitleInstructionsSettings";
 import { SnoozePresetsRow, sameSnoozePresets } from "./SnoozePresetsSettings";
 import { useDesktopUpdateState } from "../../state/desktopUpdate";
@@ -2156,7 +2157,10 @@ export function ThreadsSettingsPanel() {
             />
           }
         />
+        {!isProjectScope ? <UsageLimitFallbacksRow /> : null}
       </SettingsSection>
+
+      {!isProjectScope ? <AtMentionSettingsSection /> : null}
 
       {hasServerTargets ? (
         <SettingsSection id="auto-settle" title={gt`Auto-settle`}>
